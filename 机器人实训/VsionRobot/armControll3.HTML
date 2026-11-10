@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>瓶盖视觉识别与机械臂控制</title>
+
+<script async
+  src="https://docs.opencv.org/4.x/opencv.js"
+  onload="window.cvLoadStarted=true">
+</script>
+
+<style>
+  body {
+    font-family: Arial, "Microsoft YaHei", sans-serif;
+    max-width: 1100px;
+    margin: 18px auto;
+    padding: 0 14px;
+    line-height: 1.5;
+  }
+
+  h2, h3 { margin: 12px 0; }
+
+  .panel {
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    padding: 12px;
+    margin: 12px 0;
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin: 7px 0;
+  }
+
+  label { font-size: 14px; }
+
+  input[type="number"] {
+    width: 80px;
+    padding: 5px;
+  }
+
+  button {
+    padding: 8px 12px;
+    cursor: pointer;
+  }
+
+  #view {
+    width: 100%;
+    height: auto;
+    border: 1px solid #999;
+    touch-action: none;
+    cursor: crosshair;
+    background: #222;
+  }
+
+  #log, #detectionList {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: #f5f5f5;
+    padding: 10px;
+    max-height: 220px;
+    overflow: auto;
+  }
+
+  .hint {
+    color: #555;
+    font-size: 13px;
+  }
+
+  .danger { color: #b00020; }
+  video, #frameCanvas { display: none; }
+</style>
+</head>
+
+<body>
+<h2>瓶盖识别与机械臂控制</h2>
+
+<div class="panel">
+  <h3>1. 摄像头与 ROI</h3>
+  <div class="row">
+    <button id="startCamera">开启摄像头</button>
+    <button id="clearROI">清除 ROI</button>
+    <span id="cvStatus">OpenCV.js 加载中</span>
+  </div>
+
+  <p class="hint">
+    开启摄像头后，用鼠标在画面上拖动，圈出瓶盖所在区域。
+    程序只在该区域内识别。绿色虚线表示 ROI，红圈表示识别到的瓶盖。
+  </p>
+
+  <video id="video" autoplay playsinline></video>
+  <canvas id="frameCanvas"></canvas>
+  <canvas id="view"></canvas>
+
+  <div class="row">
+    <label>
+      最小半径 px
+      <input id="minRadius" type="number" min="1" value="8">
+    </label>
+
+    <label>
+      最大半径 px
+      <input id="maxRadius" type="number" min="2" value="45">
+    </label>
+
+    <label>
+      参数1
+      <input id="param1" type="number" min="1" value="100">
+    </label>
+
+    <label>
+      参数2
+      <input id="param2" type="number" min="1" value="28">
+    </label>
+  </div>
+</div>
+
+<div class="panel">
+  <h3>2. 像素坐标到桌面坐标</h3>
+  <p class="hint">
+    请先标定摄像头与机械臂工作台之间的比例、原点和方向。
+    下面的毫米比例是示例初始值，不是设备的真实标定结果。
+  </p>
+
+  <div class="row">
+    <label>
+      mm/px
+      <input id="mmPerPixel" type="number"
+        min="0.0001" step="0.001" value="0.5">
+    </label>
+
+    <label>
+      原点像素 X
+      <input id="originX" type="number"
+        step="1" placeholder="画面中心">
+    </label>
+
+    <label>
+      原点像素 Y
+      <input id="originY" type="number"
+        step="1" placeholder="画面中心">
+    </label>
+  </div>
+
+  <div class="row">
+    <label>
+      <input id="flipX" type="checkbox">
+      X 方向反向
+    </label>
+
+    <label>
+      <input id="flipY" type="checkbox" checked>
+      Y 方向反向
+    </label>
+  </div>
+
+  <p class="hint">
+    坐标公式：
+    X=(像素X-原点X)×比例；
+    Y=(像素Y-原点Y)×比例。
+    勾选反向选项可以改变坐标正方向。
+  </p>
+</div>
+
+<div class="panel">
+  <h3>3. 识别结果</h3>
+  <p>
+    页面会按像素 X 从小到大给瓶盖编号。
+    每个编号同时显示完整画面的像素坐标和桌面 XY 毫米坐标。
+  </p>
+
+  <div id="detectionList">尚未识别到瓶盖。</div>
+
+  <div class="row">
+    <button id="connectSerial">连接 Arduino</button>
+    <button id="disconnectSerial">断开串口</button>
+    <button id="sendTargets">发送前 5 个目标</button>
+    <button id="runB">执行 B 字形抓取</button>
+    <button id="getStatus">查询状态</button>
+  </div>
+</div>
+
+<div class="panel">
+  <h3>4. 四关节手动控制</h3>
+  <div class="row">
+    <label>关节1 <input id="j1" type="number" value="90"></label>
+    <label>关节2 <input id="j2" type="number" value="90"></label>
+    <label>关节3 <input id="j3" type="number" value="90"></label>
+    <label>关节4 <input id="j4" type="number" value="90"></label>
+    <button id="sendJoints">发送 ALL</button>
+  </div>
+
+  <div class="row">
+    <button id="home">HOME</button>
+    <button id="open">夹头打开</button>
+    <button id="close">夹头闭合</button>
+    <button id="grab">GRAB</button>
+    <button id="release">RELEASE</button>
+    <button id="vacOn">真空泵 ON</button>
+    <button id="vacOff">真空泵 OFF</button>
+  </div>
+</div>
+
+<div class="panel">
+  <h3>5. 串口信息</h3>
+  <div id="log">等待启动……</div>
+</div>
+
+<script>
+const video = document.getElementById("video");
+const view = document.getElementById("view");
+const vctx = view.getContext("2d");
+const frameCanvas = document.getElementById("frameCanvas");
+const fctx = frameCanvas.getContext("2d");
+
+const logBox = document.getElementById("log");
+const listBox = document.getElementById("detectionList");
+const cvStatus = document.getElementById("cvStatus");
+
+let cvReady = false;
+let cameraStream = null;
+let cameraStarted = false;
+let frameTimer = null;
+
+let roi = null;
+let dragStart = null;
+let detections = [];
+let processing = false;
+
+let serialPort = null;
+let serialWriter = null;
+let serialReader = null;
+
+function log(msg) {
+  const time = new Date().toLocaleTimeString();
+  logBox.textContent += "\n[" + time + "] " + msg;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function num(id, fallback = 0) {
+  const v = Number(document.getElementById(id).value);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+// OpenCV.js 初始化
+function waitForOpenCV() {
+  if (typeof cv !== "undefined" &&
+      cv.Mat &&
+      cv.HoughCircles) {
+    if (!cvReady) {
+      cvReady = true;
+      cvStatus.textContent = "OpenCV.js 已就绪";
+      log("OpenCV.js ready");
+    }
+    return;
+  }
+
+  setTimeout(waitForOpenCV, 500);
+}
+waitForOpenCV();
+
+// 开启摄像头
+document.getElementById("startCamera").onclick =
+async function () {
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment" },
+      audio: false
+    });
+
+    video.srcObject = cameraStream;
+
+    await new Promise(resolve => {
+      video.onloadedmetadata = resolve;
+    });
+
+    await video.play();
+
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+
+    view.width = w;
+    view.height = h;
+    frameCanvas.width = w;
+    frameCanvas.height = h;
+
+    cameraStarted = true;
+    roi = null;
+    detections = [];
+
+    if (frameTimer) clearInterval(frameTimer);
+    frameTimer = setInterval(processFrame, 180);
+
+    log("Camera started: " + w + " x " + h);
+    log("请用鼠标拖动框选 ROI。");
+  } catch (e) {
+    log("摄像头启动失败: " + e.message);
+  }
+};
+
+// 清除 ROI
+document.getElementById("clearROI").onclick = function () {
+  roi = null;
+  detections = [];
+  listBox.textContent = "ROI 已清除，请重新框选。";
+  log("ROI cleared");
+};
+
+// 鼠标坐标换算到图像像素坐标
+function pointerToPixel(e) {
+  const rect = view.getBoundingClientRect();
+
+  return {
+    x: clamp(
+      (e.clientX - rect.left) * view.width / rect.width,
+      0, view.width
+    ),
+    y: clamp(
+      (e.clientY - rect.top) * view.height / rect.height,
+      0, view.height
+    )
+  };
+}
+
+view.addEventListener("pointerdown", function (e) {
+  if (!cameraStarted) return;
+
+  view.setPointerCapture(e.pointerId);
+
+  dragStart = pointerToPixel(e);
+  roi = {
+    x: dragStart.x,
+    y: dragStart.y,
+    w: 1,
+    h: 1
+  };
+});
+
+view.addEventListener("pointermove", function (e) {
+  if (!dragStart) return;
+
+  const p = pointerToPixel(e);
+
+  roi = {
+    x: Math.min(dragStart.x, p.x),
+    y: Math.min(dragStart.y, p.y),
+    w: Math.abs(p.x - dragStart.x),
+    h: Math.abs(p.y - dragStart.y)
+  };
+});
+
+function finishROI() {
+  if (!roi) {
+    dragStart = null;
+    return;
+  }
+
+  if (roi.w < 10 || roi.h < 10) {
+    roi = null;
+    log("ROI 太小，请重新框选。");
+  } else {
+    log(
+      "ROI: x=" + Math.round(roi.x) +
+      ", y=" + Math.round(roi.y) +
+      ", w=" + Math.round(roi.w) +
+      ", h=" + Math.round(roi.h)
+    );
+  }
+
+  dragStart = null;
+}
+
+view.addEventListener("pointerup", finishROI);
+view.addEventListener("pointercancel", finishROI);
+
+// 将像素坐标换算到机械臂工作台坐标
+function pixelToWorld(px, py) {
+  let scale = num("mmPerPixel", 0.5);
+  if (scale <= 0) scale = 0.5;
+
+  let ox = num("originX", view.width / 2);
+  let oy = num("originY", view.height / 2);
+
+  // 未输入原点时，默认使用图像中心
+  const oxInput = document.getElementById("originX").value;
+  const oyInput = document.getElementById("originY").value;
+
+  if (oxInput.trim() === "") ox = view.width / 2;
+  if (oyInput.trim() === "") oy = view.height / 2;
+
+  let x = (px - ox) * scale;
+  let y = (py - oy) * scale;
+
+  if (document.getElementById("flipX").checked) x = -x;
+  if (document.getElementById("flipY").checked) y = -y;
+
+  return { x, y };
+}
+
+// 根据 ROI 进行圆形检测
+function detectCaps() {
+  detections = [];
+
+  if (!cvReady || !roi) return;
+  if (roi.w < 10 || roi.h < 10) return;
+
+  const x = clamp(Math.floor(roi.x), 0, view.width - 1);
+  const y = clamp(Math.floor(roi.y), 0, view.height - 1);
+
+  const w = clamp(
+    Math.ceil(roi.w),
+    1,
+    view.width - x
+  );
+
+  const h = clamp(
+    Math.ceil(roi.h),
+    1,
+    view.height - y
+  );
+
+  if (w < 10 || h < 10) return;
+
+  let src = null;
+  let cropped = null;
+  let gray = null;
+  let blurred = null;
+  let circles = null;
+
+  try {
+    // 这里读入完整图像
+    src = cv.imread(frameCanvas);
+
+    // 仅裁切 ROI 做识别
+    const rect = new cv.Rect(x, y, w, h);
+    cropped = src.roi(rect);
+
+    gray = new cv.Mat();
+    blurred = new cv.Mat();
+    circles = new cv.Mat();
+
+    cv.cvtColor(cropped, gray, cv.COLOR_RGBA2GRAY);
+
+    cv.GaussianBlur(
+      gray,
+      blurred,
+      new cv.Size(9, 9),
+      2,
+      2,
+      cv.BORDER_DEFAULT
+    );
+
+    const minR = Math.max(1, Math.round(num("minRadius", 8)));
+    const maxR = Math.max(
+      minR + 1,
+      Math.round(num("maxRadius", 45))
+    );
+
+    const p1 = Math.max(1, num("param1", 100));
+    const p2 = Math.max(1, num("param2", 28));
+
+    cv.HoughCircles(
+      blurred,
+      circles,
+      cv.HOUGH_GRADIENT,
+      1.2,
+      Math.max(10, minR * 2),
+      p1,
+      p2,
+      minR,
+      maxR
+    );
+
+    // circles 的圆心坐标是 ROI 内坐标。
+    // 必须加上 ROI 左上角偏移，恢复到完整图像坐标。
+    for (let i = 0; i < circles.cols; i++) {
+      const cx = Math.round(circles.data32F[i * 3]) + x;
+      const cy = Math.round(circles.data32F[i * 3 + 1]) + y;
+      const r = Math.round(circles.data32F[i * 3 + 2]);
+
+      const world = pixelToWorld(cx, cy);
+
+      detections.push({
+        px: cx,
+        py: cy,
+        r: r,
+        x: world.x,
+        y: world.y
+      });
+    }
+
+    // 排序，使固定不动的瓶盖编号较稳定
+    detections.sort((a, b) => {
+      if (a.px !== b.px) return a.px - b.px;
+      return a.py - b.py;
+    });
+
+  } catch (e) {
+    log("视觉识别错误: " + e.message);
+  } finally {
+    if (circles) circles.delete();
+    if (blurred) blurred.delete();
+    if (gray) gray.delete();
+    if (cropped) cropped.delete();
+    if (src) src.delete();
+  }
+}
+
+// 绘制视频、ROI、红圈及坐标
+function drawOverlay() {
+  vctx.clearRect(0, 0, view.width, view.height);
+  vctx.drawImage(frameCanvas, 0, 0);
+
+  if (roi) {
+    vctx.save();
+    vctx.strokeStyle = "#00ff66";
+    vctx.lineWidth = 2;
+    vctx.setLineDash([8, 5]);
+    vctx.strokeRect(roi.x, roi.y, roi.w, roi.h);
+    vctx.restore();
+  }
+
+  vctx.save();
+  vctx.font = "14px monospace";
+  vctx.textBaseline = "top";
+
+  detections.forEach((d, i) => {
+    // 每个检测结果都以红圈标记
+    vctx.beginPath();
+    vctx.arc(d.px, d.py, d.r, 0, Math.PI * 2);
+    vctx.strokeStyle = "#ff2020";
+    vctx.lineWidth = 2;
+    vctx.stroke();
+
+    const label =
+      "#" + (i + 1) +
+      " px(" + d.px + "," + d.py + ")" +
+      " XY(" + d.x.toFixed(1) + "," +
+      d.y.toFixed(1) + ")";
+
+    vctx.fillStyle = "rgba(255,255,255,0.80)";
+    vctx.fillRect(d.px + 5, d.py + 5, 215, 18);
+
+    vctx.fillStyle = "#e00000";
+    vctx.fillText(label, d.px + 8, d.py + 7);
+  });
+
+  vctx.restore();
+
+  if (detections.length === 0) {
+    listBox.textContent = roi
+      ? "ROI 内暂未识别到瓶盖。可调整参数1、参数2与半径范围。"
+      : "请先用鼠标框选 ROI。";
+    return;
+  }
+
+  listBox.textContent = detections.map((d, i) =>
+    "#" + (i + 1) +
+    "  像素=(" + d.px + ", " + d.py + ")" +
+    "  桌面XY=(" + d.x.toFixed(2) +
+    ", " + d.y.toFixed(2) + ") mm"
+  ).join("\n");
+}
+
+// 定时更新：每一帧都重新绘制 ROI 边框
+function processFrame() {
+  if (!cameraStarted || video.readyState < 2) return;
+  if (processing) return;
+
+  processing = true;
+
+  try {
+    fctx.drawImage(video, 0, 0, frameCanvas.width, frameCanvas.height);
+
+    if (cvReady && roi && roi.w >= 10 && roi.h >= 10) {
+      detectCaps();
+    } else {
+      detections = [];
+    }
+
+    drawOverlay();
+  } finally {
+    processing = false;
+  }
+}
+
+// ---------------- Web Serial ----------------
+async function closeSerial() {
+  if (serialReader) {
+    try { await serialReader.cancel(); } catch (e) {}
+    serialReader = null;
+  }
+  if (serialWriter) {
+    try { await serialWriter.releaseLock(); } catch (e) {}
+    serialWriter = null;
+  }
+  if (serialPort) {
+    try { await serialPort.close(); } catch (e) {}
+    serialPort = null;
+  }
+  log("串口已断开");
+}
+
+async function sendLine(line) {
+  if (!serialWriter) {
+    log("未连接 Arduino 串口");
+    return false;
+  }
+
+  try {
+    // 统一使用 CRLF。
+    // Arduino 同时兼容 CR、LF 和 CRLF。
+    await serialWriter.write(
+      new TextEncoder().encode(line + "\r\n")
+    );
+
+    log(">> " + line);
+    return true;
+  } catch (e) {
+    log("串口发送失败: " + e.message);
+    await closeSerial();
+    return false;
+  }
+}
+
+async function readSerialLoop(reader) {
+  const decoder = new TextDecoder();
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+
+      if (done) break;
+
+      if (value) {
+        log("Arduino: " + decoder.decode(value));
+      }
+    }
+  } catch (e) {
+    log("串口读取结束: " + e.message);
+  } finally {
+    await closeSerial();
+  }
+}
+
+document.getElementById("connectSerial").onclick =
+async function () {
+  try {
+    if (!("serial" in navigator)) {
+      log("当前浏览器不支持 Web Serial，请使用新版 Chrome/Edge。");
+      return;
+    }
+
+    serialPort = await navigator.serial.requestPort();
+    await serialPort.open({ baudRate: 115200 });
+
+    serialWriter = serialPort.writable.getWriter();
+
+    serialReader = serialPort.readable.getReader();
+    readSerialLoop(serialReader);
+
+    log("Arduino 串口已连接");
+  } catch (e) {
+    log("串口连接失败: " + e.message);
+  }
+};
+
+document.getElementById("disconnectSerial").onclick = closeSerial;
+
+// 发送同一组检测结果中的前五个瓶盖
+document.getElementById("sendTargets").onclick =
+async function () {
+  if (!serialWriter) {
+    log("请先连接 Arduino");
+    return;
+  }
+
+  // 复制同一帧结果，保证编号、坐标和发送对象一致
+  const snapshot = detections.slice(0, 5).map(d => ({
+    x: d.x,
+    y: d.y,
+    px: d.px,
+    py: d.py
+  }));
+
+  if (snapshot.length === 0) {
+    log("当前没有可发送的瓶盖目标");
+    return;
+  }
+
+  if (detections.length > 5) {
+    log("检测到 " + detections.length +
+        " 个瓶盖，本次只发送排序后的前 5 个。");
+  }
+
+  await sendLine("CLEAR");
+  await sleep(80);
+
+  for (let i = 0; i < snapshot.length; i++) {
+    const d = snapshot[i];
+
+    const command =
+      "TARGET " + d.x.toFixed(2) +
+      " " + d.y.toFixed(2);
+
+    const ok = await sendLine(command);
+
+    if (!ok) return;
+    await sleep(60);
+  }
+
+  log("目标发送完成，共 " + snapshot.length + " 个。");
+};
+
+// 执行抓取前，请确认坐标标定和关节方向正确
+document.getElementById("runB").onclick =
+async function () {
+  if (!serialWriter) {
+    log("请先连接 Arduino");
+    return;
+  }
+
+  log("正在请求 Arduino 执行 RUNB");
+  await sendLine("RUNB");
+  // 等待动作完成，延时后回HOME，可自行调整延时
+  await sleep(1500);
+  await sendLine("HOME");
+  log("RUNB动作完成，已返回HOME");
+};
+
+document.getElementById("getStatus").onclick =
+function () {
+  sendLine("STATUS");
+};
+
+// 手动四关节角度控制
+document.getElementById("sendJoints").onclick =
+function () {
+  const j1 = Math.round(num("j1", 90));
+  const j2 = Math.round(num("j2", 90));
+  const j3 = Math.round(num("j3", 90));
+  const j4 = Math.round(num("j4", 90));
+
+  const a = [j1, j2, j3, j4];
+
+  if (a.some(v => v < 10 || v > 170)) {
+    log("手动角度必须在 10° 到 170° 之间。");
+    return;
+  }
+
+  sendLine("ALL " + a.join(" "));
+};
+
+document.getElementById("home").onclick =
+function () { sendLine("HOME"); };
+
+document.getElementById("open").onclick =
+function () { sendLine("OPEN"); };
+
+document.getElementById("close").onclick =
+function () { sendLine("CLOSE"); };
+
+document.getElementById("grab").onclick =
+function () { sendLine("GRAB"); };
+
+document.getElementById("release").onclick =
+function () { sendLine("RELEASE"); };
+
+document.getElementById("vacOn").onclick =
+function () { sendLine("VAC ON"); };
+
+document.getElementById("vacOff").onclick =
+function () { sendLine("VAC OFF"); };
+
+</script>
+</body>
+</html>

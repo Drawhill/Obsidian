@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>瓶盖视觉识别与机械臂串口控制</title>
+<style>
+body{font-family:system-ui,"Microsoft YaHei",sans-serif;max-width:1100px;margin:20px auto;padding:0 14px;color:#222}
+h1{font-size:1.5rem}button,input{font:inherit;padding:8px;margin:4px}button{cursor:pointer}
+.panel{border:1px solid #ccc;border-radius:10px;padding:12px;margin:12px 0}
+canvas{max-width:100%;border:1px solid #aaa}video{display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
+small{color:#555}.log{white-space:pre-wrap;background:#111;color:#ddd;padding:10px;max-height:180px;overflow:auto}
+label{display:inline-block;margin:4px}
+</style>
+</head>
+<body>
+<h1>瓶盖视觉识别 + Arduino Mega 2560 机械臂控制</h1>
+<p><b>注意：</b>先用串口手动调试和空载测试。此页的视觉坐标换算是线性标定示例，必须按实际摄像头视野、机械臂基座位置和桌面坐标校准后才能自动抓取。</p>
+<div class="panel">
+  <button id="camBtn">开启摄像头</button><button id="stopCam">关闭摄像头</button>
+  <button id="serialBtn">连接 Arduino 串口</button><button id="disconnectBtn">断开串口</button>
+  <div id="status">摄像头未启动；串口未连接。</div>
+  <video id="video" autoplay playsinline></video>
+  <canvas id="canvas" width="640" height="480"></canvas>
+</div>
+<div class="panel">
+<h3>识别参数与坐标标定</h3>
+<div class="grid">
+<label>识别阈值(灰度)<input id="threshold" type="number" value="100" min="0" max="255"></label>
+<label>最小圆半径(px)<input id="minR" type="number" value="8" min="2" max="100"></label>
+<label>最大圆半径(px)<input id="maxR" type="number" value="60" min="3" max="200"></label>
+<label>像素比例(mm/px)<input id="scale" type="number" value="0.5" step="0.01"></label>
+<label>桌面原点像素 X<input id="originX" type="number" value="320"></label>
+<label>桌面原点像素 Y<input id="originY" type="number" value="240"></label>
+<label>坐标 X 方向<input id="xDir" type="number" value="1" min="-1" max="1" step="2"></label>
+<label>坐标 Y 方向<input id="yDir" type="number" value="-1" min="-1" max="1" step="2"></label>
+</div>
+<button id="detectBtn">识别瓶盖</button><button id="sendTargetsBtn">发送前5个坐标</button><button id="runBtn">执行抓取并摆成 B</button>
+<p><small>当前示例使用 OpenCV.js HoughCircles 检测圆形。光照、瓶盖颜色和背景会影响结果；可调整阈值和半径。发送坐标前请先校准。</small></p>
+<div id="targets">尚未识别。</div>
+</div>
+<div class="panel">
+<h3>手动控制</h3>
+<div class="grid">
+<label>关节1角度<input id="a1" type="number" value="90"></label>
+<label>关节2角度<input id="a2" type="number" value="90"></label>
+<label>关节3角度<input id="a3" type="number" value="90"></label>
+<label>关节4角度<input id="a4" type="number" value="90"></label>
+</div>
+<button id="jointBtn">发送 ALL 角度</button>
+<button data-cmd="HOME">HOME</button><button data-cmd="OPEN">夹头打开</button><button data-cmd="CLOSE">夹头夹紧</button>
+<button data-cmd="GRAB">同步抓取(夹头+吸泵)</button><button data-cmd="RELEASE">同步释放</button>
+<button data-cmd="VAC ON">真空泵开</button><button data-cmd="VAC OFF">真空泵关</button>
+<button data-cmd="STATUS">状态</button><button data-cmd="HELP">帮助</button>
+</div>
+<div class="panel"><h3>串口日志</h3><div id="log" class="log"></div></div>
+<script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+<script>
+const video=document.getElementById('video'), canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status'), logEl=document.getElementById('log'), targetsEl=document.getElementById('targets');
+let stream=null, port=null, writer=null, reader=null, detected=[], cvReady=false;
+function log(s){logEl.textContent += s+"\\n";logEl.scrollTop=logEl.scrollHeight}
+function status(s){statusEl.textContent=s}
+function waitCv(){return new Promise((resolve,reject)=>{let n=0;const t=setInterval(()=>{if(window.cv&&cv.Mat){clearInterval(t);cvReady=true;resolve()}if(++n>100){clearInterval(t);reject(new Error("OpenCV.js 未加载，请检查网络"))}},200)})}
+document.getElementById('camBtn').onclick=async()=>{try{stream=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480},audio:false});video.srcObject=stream;await video.play();const draw=()=>{if(stream&&video.readyState>=2){ctx.drawImage(video,0,0,canvas.width,canvas.height)}if(stream)requestAnimationFrame(draw)};draw();status("摄像头已启动")}catch(e){status("摄像头错误："+e.message)}};
+document.getElementById('stopCam').onclick=()=>{if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;status("摄像头已关闭")};
+async function sendLine(line){if(!writer){log("未连接串口，无法发送："+line);return}await writer.write(new TextEncoder().encode(line+"\\n"));log(">> "+line)}
+document.getElementById('serialBtn').onclick=async()=>{try{if(!('serial' in navigator)){alert("请使用支持 Web Serial 的 Chrome/Edge，并通过 localhost 或 HTTPS 打开网页。");return}port=await navigator.serial.requestPort();await port.open({baudRate:115200});writer=port.writable.getWriter();const decoder=new TextDecoderStream();port.readable.pipeTo(decoder.writable).catch(()=>{});reader=decoder.readable.getReader();(async()=>{while(true){try{const {value,done}=await reader.read();if(done)break;if(value)log(value.trimEnd())}catch(e){break}}})();status("Arduino 串口已连接")}catch(e){status("串口连接失败："+e.message)}};
+document.getElementById('disconnectBtn').onclick=async()=>{try{if(writer){writer.releaseLock();writer=null}if(reader){await reader.cancel();reader.releaseLock();reader=null}if(port){await port.close();port=null}}catch(e){}status("串口已断开")};
+document.querySelectorAll('[data-cmd]').forEach(b=>b.onclick=()=>sendLine(b.dataset.cmd));
+document.getElementById('jointBtn').onclick=()=>sendLine(`ALL ${+a1.value} ${+a2.value} ${+a3.value} ${+a4.value}`);
+function detect(){
+ if(!cvReady)throw new Error("OpenCV.js 尚未加载完成");
+ ctx.drawImage(video,0,0,canvas.width,canvas.height);
+ let src=cv.imread(canvas), gray=new cv.Mat(), circles=new cv.Mat();
+ try{
+  cv.cvtColor(src,gray,cv.COLOR_RGBA2GRAY);cv.GaussianBlur(gray,gray,new cv.Size(9,9),2,2,cv.BORDER_DEFAULT);
+  const minR=+document.getElementById('minR').value,maxR=+document.getElementById('maxR').value;
+  cv.HoughCircles(gray,circles,cv.HOUGH_GRADIENT,1.2,Math.max(12,minR*2),100,25,minR,maxR);
+  detected=[];
+  for(let i=0;i<circles.cols;i++){let x=circles.data32F[i*3],y=circles.data32F[i*3+1],r=circles.data32F[i*3+2];detected.push({px:x,py:y,r})}
+  detected.sort((a,b)=>a.py-b.py || a.px-b.px);
+  cv.imshow(canvas,src);
+  detected.forEach((p,i)=>{ctx.beginPath();ctx.arc(p.px,p.py,p.r,0,Math.PI*2);ctx.strokeStyle="#00ff00";ctx.lineWidth=2;ctx.stroke();ctx.fillStyle="#ff0000";ctx.fillText(String(i+1),p.px+5,p.py-5)});
+  const s=+document.getElementById('scale').value, ox=+document.getElementById('originX').value, oy=+document.getElementById('originY').value;
+  const xd=+document.getElementById('xDir').value, yd=+document.getElementById('yDir').value;
+  detected=detected.map(p=>({...p,x:(p.px-ox)*s*xd,y:(p.py-oy)*s*yd}));
+  targetsEl.textContent=detected.length?detected.map((p,i)=>`${i+1}: pixel(${p.px.toFixed(1)}, ${p.py.toFixed(1)}) -> XY(${p.x.toFixed(1)}, ${p.y.toFixed(1)}) mm`).join("\\n"):"没有检测到瓶盖";
+  status(`检测到 ${detected.length} 个候选瓶盖`);
+ }finally{src.delete();gray.delete();circles.delete()}
+}
+document.getElementById('detectBtn').onclick=async()=>{try{if(!cvReady)await waitCv();detect()}catch(e){status(e.message)}};
+document.getElementById('sendTargetsBtn').onclick=async()=>{if(detected.length<1){alert("请先识别瓶盖");return}const list=detected.slice(0,5);await sendLine("CLEAR");for(const p of list)await sendLine(`TARGET ${p.x.toFixed(2)} ${p.y.toFixed(2)}`);log(`已发送 ${list.length} 个坐标。请确认工作空间后再执行 RUNB。`)};
+document.getElementById('runBtn').onclick=async()=>{if(detected.length<1){alert("请先识别并发送瓶盖坐标");return}if(!confirm("机械臂将自动抓取已发送的目标，并放到预设 B 字形位置。已确认坐标标定、限位和无障碍物吗？"))return;await sendLine("RUNB")};
+</script>
+</body></html>
